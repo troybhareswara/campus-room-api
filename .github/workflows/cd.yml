@@ -1,0 +1,179 @@
+name: Continuous Deployment Pipeline (Lab 5 - Sub-CPMK521)
+
+on:
+  push:
+    branches: [ "main" ]
+    tags:
+      - 'v*'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  # Tahap 5: ubah menjadi "true" untuk menyimulasikan rilis cacat pada kandidat
+  SIMULATE_BROKEN_RELEASE: "false"
+
+jobs:
+  # ===================================================================
+  # STAGE 1: CONTINUOUS INTEGRATION (TEST & PUSH IMAGE KE REGISTRY)
+  # ===================================================================
+  build-and-publish:
+    name: Run Pytest & Push Image to GHCR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+      image_uri: ${{ steps.prep.outputs.image_lc }}:${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Automated Unit Tests
+        run: |
+          pip install -r requirements.txt
+          pytest -v
+
+      - name: Normalize Lowercase Image URI
+        id: prep
+        run: echo "image_lc=${REGISTRY}/${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Release Version Tag
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.prep.outputs.image_lc }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+            type=sha,prefix=sha-
+
+      - name: Set Up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & Push Image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # ===================================================================
+  # STAGE 2: CONTINUOUS DEPLOYMENT (HEALTH-GATED SWAP + AUTO-ROLLBACK)
+  # Hanya berjalan saat tag rilis v* didorong
+  # ===================================================================
+  deploy-to-cloud-vm:
+    name: Deploy to Cloud VM via SSH Deploy Key
+    runs-on: ubuntu-latest
+    needs: build-and-publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    env:
+      IMAGE_URI: ${{ needs.build-and-publish.outputs.image_uri }}
+      APP_VERSION: ${{ needs.build-and-publish.outputs.image_tag }}
+      VM_HOST: ${{ secrets.VM_HOST }}
+      VM_USER: ${{ secrets.VM_USER }}
+      VM_PORT: ${{ secrets.VM_PORT }}
+
+    steps:
+      - name: Load SSH Deploy Key (Ed25519)
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$VM_PORT" -H "$VM_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "Deploy key loaded for ${VM_USER}@${VM_HOST}:${VM_PORT}"
+
+      - name: Remote Health-Gated Swap on Cloud VM
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "$VM_PORT" -o IdentitiesOnly=yes "${VM_USER}@${VM_HOST}" \
+            IMAGE_URI="$IMAGE_URI" APP_VERSION="$APP_VERSION" SIMULATE_BROKEN_RELEASE="$SIMULATE_BROKEN_RELEASE" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          APP=campus-room-prod
+          CANDIDATE=campus-room-candidate
+
+          echo "==> [1/4] SSH login OK sebagai $(whoami) di $(hostname)"
+          echo "==> [2/4] docker pull ${IMAGE_URI}"
+          docker pull "${IMAGE_URI}"
+
+          docker rm -f "${CANDIDATE}" >/dev/null 2>&1 || true
+          echo "==> [3/4] Menjalankan kandidat v${APP_VERSION} di 127.0.0.1:8081"
+          docker run -d --name "${CANDIDATE}" \
+            -p 127.0.0.1:8081:8080 \
+            -e APP_VERSION="${APP_VERSION}" \
+            -e SIMULATE_BROKEN_RELEASE="${SIMULATE_BROKEN_RELEASE}" \
+            "${IMAGE_URI}"
+
+          code=000
+          for i in $(seq 1 15); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/healthz || true)
+            echo "    healthcheck kandidat percobaan ${i}/15: HTTP ${code}"
+            [ "${code}" = "200" ] && break
+            sleep 2
+          done
+
+          if [ "${code}" != "200" ]; then
+            echo "[AUTO-ROLLBACK TRIGGERED] Kandidat baru gagal healthcheck (HTTP ${code})!"
+            docker logs --tail 20 "${CANDIDATE}" || true
+            docker rm -f "${CANDIDATE}"
+            echo "Kontainer produksi lama tetap melayani pengguna:"
+            docker ps --filter "name=${APP}"
+            exit 1
+          fi
+
+          echo "==> [4/4] Kandidat sehat (HTTP 200). Swap ke port produksi 8080"
+          docker rm -f "${CANDIDATE}"
+          docker rm -f "${APP}" >/dev/null 2>&1 || true
+          docker run -d --name "${APP}" \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            -e APP_VERSION="${APP_VERSION}" \
+            "${IMAGE_URI}"
+
+          for i in $(seq 1 15); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)
+            [ "${code}" = "200" ] && break
+            sleep 2
+          done
+          echo "    produksi lokal: HTTP ${code}"
+          [ "${code}" = "200" ] || exit 1
+
+          docker image prune -f >/dev/null
+          docker ps --filter "name=${APP}"
+          REMOTE
+
+      - name: External Verification (HTTP 200 from Internet)
+        run: |
+          for i in $(seq 1 10); do
+            body=$(curl -sf "http://${VM_HOST}:8080/healthz" || true)
+            if echo "$body" | grep -q "\"version\":\"${APP_VERSION}\""; then
+              echo "HTTP 200 OK dari http://${VM_HOST}:8080/healthz"
+              echo "$body"
+              exit 0
+            fi
+            echo "Percobaan ${i}/10 belum sesuai, menunggu..."
+            sleep 3
+          done
+          echo "Verifikasi eksternal gagal"
+          exit 1
+
+      - name: Cleanup Deploy Key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
